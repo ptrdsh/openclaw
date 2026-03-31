@@ -130,6 +130,15 @@ export const registerTelegramHandlers = ({
   const TELEGRAM_TEXT_FRAGMENT_MAX_ID_GAP = 1;
   const TELEGRAM_TEXT_FRAGMENT_MAX_PARTS = 12;
   const TELEGRAM_TEXT_FRAGMENT_MAX_TOTAL_CHARS = 50_000;
+  const INBOUND_DEDUP_WINDOW_MS = 30_000;
+  const INBOUND_DEDUP_FLOOD_THRESHOLD = 5;
+  const inboundSeenIds = new Map<string, { seenAtMs: number; count: number }>();
+  const pruneInboundSeenIds = () => {
+    const cutoff = Date.now() - INBOUND_DEDUP_WINDOW_MS;
+    for (const [key, val] of inboundSeenIds) {
+      if (val.seenAtMs < cutoff) inboundSeenIds.delete(key);
+    }
+  };
   const mediaGroupTimeoutMs =
     typeof opts.testTimings?.mediaGroupFlushMs === "number" &&
     Number.isFinite(opts.testTimings.mediaGroupFlushMs)
@@ -1018,6 +1027,24 @@ export const registerTelegramHandlers = ({
     const debounceKey = senderId
       ? `telegram:${accountId ?? "default"}:${conversationKey}:${senderId}:${debounceLane}`
       : null;
+    // Deduplication guard: drop repeated deliveries of the same message_id within the window.
+    if (typeof msg.message_id === "number") {
+      pruneInboundSeenIds();
+      const dedupKey = `${accountId ?? "default"}:${chatId}:${msg.message_id}`;
+      const existing = inboundSeenIds.get(dedupKey);
+      if (existing) {
+        existing.count += 1;
+        existing.seenAtMs = Date.now();
+        if (existing.count === INBOUND_DEDUP_FLOOD_THRESHOLD) {
+          logger.warn(
+            `telegram: duplicate message flood detected — message_id=${msg.message_id} chat=${chatId} ` +
+              `suppressed ${existing.count} duplicate(s) within ${INBOUND_DEDUP_WINDOW_MS / 1000}s window`,
+          );
+        }
+        return;
+      }
+      inboundSeenIds.set(dedupKey, { seenAtMs: Date.now(), count: 1 });
+    }
     await inboundDebouncer.enqueue({
       ctx,
       msg,
